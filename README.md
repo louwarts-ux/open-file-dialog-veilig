@@ -13,8 +13,8 @@ herschreven naar het veilige, moderne Electron-patroon.
 | Geen afzendercontrole | Main accepteert alleen verzoeken van de eigen `index.html`, in het hoofdframe |
 | Pad via `innerHTML` (XSS → Node-toegang) | `textContent` + strenge Content-Security-Policy (`default-src 'none'`, geen inline script of style, geen iframes, `base-uri` en `form-action` dicht) |
 | Oude callback-API van `showOpenDialog` | Promise-API, gekoppeld aan het venster |
-| — | Nieuwe vensters, navigatie (ook in iframes) en `<webview>` geblokkeerd, voor élk venster van de app (`web-contents-created`) |
-| — | Alle permissieverzoeken (camera, microfoon, locatie, meldingen …) geweigerd |
+| — | Nieuwe vensters, navigatie en `<webview>` geblokkeerd, en iframes laden en navigeren helemaal niet; voor élk venster van de app (`web-contents-created`) |
+| — | Alle permissieverzoeken (camera, microfoon, locatie, meldingen …) geweigerd, in elke sessie (`session-created`) |
 | — | Een ondersteunde Electron-versie (45) en een `package-lock.json` |
 
 ## Flow
@@ -58,10 +58,10 @@ toont de dialoog daar een mapkiezer.
 4. annuleren geeft een nette melding;
 5. een vreemde pagina met hetzelfde preload-script wordt geweigerd;
 6. de renderer draait met `sandbox`, `contextIsolation` en zonder `nodeIntegration`;
-7. een andere lokale `file://`-pagina met hetzelfde preload-script wordt ook geweigerd;
-8. navigatie weg van de pagina en nieuwe vensters worden tegengehouden;
-9. permissieverzoeken worden geweigerd;
-10. de CSP houdt inline script en iframes tegen.
+7. een andere lokale `file://`-pagina met hetzelfde preload-script wordt ook geweigerd (regressie-afdekking: de exacte URL-vergelijking deed dit al);
+8. navigatie weg van de pagina en nieuwe vensters worden tegengehouden, ook in een ander venster van de app;
+9. permissieverzoeken worden geweigerd door de handlers (met een nep-microfoon, zodat "geen apparaat" geen rol speelt);
+10. de CSP meldt en blokkeert inline script (`script-src`) en iframes (`frame-src`).
 
 ```bash
 npm ci

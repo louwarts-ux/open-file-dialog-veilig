@@ -12,11 +12,12 @@ function isTrustedSender (frame) {
 }
 
 // Voor élk webContents van de app (ook vensters die later bijkomen), niet alleen het hoofdvenster:
-// geen nieuwe vensters en geen navigatie weg van onze eigen pagina, ook niet in een iframe.
+// geen nieuwe vensters, geen navigatie weg van onze eigen pagina, en iframes laden en navigeren
+// helemaal niet (ook hun eerste pagina niet; de CSP met frame-src 'none' doet hetzelfde).
 app.on('web-contents-created', (_event, contents) => {
   contents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  contents.on('will-navigate', (event, url) => {
-    if (url !== INDEX_URL) event.preventDefault()
+  contents.on('will-navigate', (event) => {
+    if (event.url !== INDEX_URL) event.preventDefault()
   })
   contents.on('will-frame-navigate', (event) => {
     if (!event.isMainFrame) event.preventDefault()
@@ -52,12 +53,17 @@ ipcMain.handle('dialog:openFile', async (event) => {
   return canceled ? [] : filePaths
 })
 
-app.whenReady().then(() => {
-  // Deze app heeft geen enkele permissie nodig (camera, microfoon, locatie, meldingen, klembord...).
-  // Zonder deze handlers keurt Electron zulke verzoeken standaard goed.
-  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
-  session.defaultSession.setPermissionCheckHandler(() => false)
+// Deze app heeft geen enkele permissie nodig (camera, microfoon, locatie, meldingen, klembord...).
+// Zonder deze handlers keurt Electron zulke verzoeken standaard goed. Ook voor sessies die later
+// ontstaan (een venster met een eigen partition), niet alleen de standaardsessie.
+function weigerPermissies (ses) {
+  ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  ses.setPermissionCheckHandler(() => false)
+}
+app.on('session-created', weigerPermissies)
 
+app.whenReady().then(() => {
+  weigerPermissies(session.defaultSession)
   createWindow()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
