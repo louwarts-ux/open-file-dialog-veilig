@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
+const { pathToFileURL } = require('node:url')
 
 async function mockDialog (app, result) {
   await app.evaluate(({ dialog }, r) => { dialog.showOpenDialog = async () => r }, result)
@@ -13,6 +14,7 @@ async function mockDialog (app, result) {
   // Standaard mét de OS-sandbox van Chromium. Alleen waar die niet kan (als root, of in CI zonder user
   // namespaces) zet je ELECTRON_NO_SANDBOX=1; dan is test 6 het enige bewijs voor sandbox: true.
   const extra = process.env.ELECTRON_NO_SANDBOX === '1' ? ['--no-sandbox'] : []
+  extra.push('--use-fake-device-for-media-stream') // een nep-microfoon voor test 9 (zonder de nep-toestemming)
   const app = await electron.launch({ executablePath: require('electron'), args: [path.join(__dirname, '.'), ...extra] })
   const page = await app.firstWindow()
   await page.waitForSelector('#select-directory')
@@ -85,34 +87,61 @@ async function mockDialog (app, result) {
   assert.match(rejectedFile, /^geweigerd: .*onbekende afzender/)
   pass('verzoek van een andere file://-pagina geweigerd')
 
-  // 8. Navigatie weg van de eigen pagina en nieuwe vensters worden tegengehouden.
-  const voor = page.url()
-  await page.evaluate(() => { window.location.href = 'https://example.com/' })
-  await page.waitForTimeout(500)
-  assert.equal(page.url(), voor)
-  assert.equal(await page.evaluate(() => window.open('https://example.com/')), null)
-  assert.equal((await app.windows()).length, 1)
-  pass('navigatie weg en nieuwe vensters geblokkeerd')
+  // 8. Navigatie weg en nieuwe vensters worden tegengehouden, ook in een ánder venster van de app
+  //    (de blokkade geldt app-breed via web-contents-created). Deterministisch: een luisteraar in main
+  //    die ná die van de app is geregistreerd, ziet of will-navigate is tegengehouden.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ofd-nav-'))
+  const startPagina = path.join(tmp, 'start.html')
+  const doelPagina = path.join(tmp, 'doel.html')
+  fs.writeFileSync(startPagina, '<p>start</p>')
+  fs.writeFileSync(doelPagina, '<p>doel</p>')
+  const nav = await app.evaluate(async ({ BrowserWindow }, { start, doelUrl }) => {
+    const w = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true } })
+    await w.loadFile(start)
+    const tegengehouden = new Promise((resolve) => {
+      w.webContents.once('will-navigate', (event) => setImmediate(() => resolve(event.defaultPrevented)))
+    })
+    w.webContents.executeJavaScript(`location.href = ${JSON.stringify(doelUrl)}`)
+    const result = {
+      tegengehouden: await tegengehouden,
+      open: await w.webContents.executeJavaScript('String(window.open("about:blank"))'),
+      vensters: BrowserWindow.getAllWindows().length
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    result.url = w.webContents.getURL()
+    w.destroy()
+    return result
+  }, { start: startPagina, doelUrl: pathToFileURL(doelPagina).href })
+  assert.equal(nav.tegengehouden, true, 'will-navigate tegengehouden')
+  assert.ok(nav.url.endsWith('/start.html'), `bleef op de startpagina, niet ${nav.url}`)
+  assert.equal(nav.open, 'null', 'window.open geeft null')
+  assert.equal(nav.vensters, 2, 'geen extra venster (hoofdvenster + testvenster)')
+  pass('navigatie weg en nieuwe vensters geblokkeerd, ook in een ander venster')
 
-  // 9. Permissies (meldingen, camera, ...) worden geweigerd.
+  // 9. Permissies worden geweigerd: meldingen via de check-handler, de microfoon via de request-handler.
+  //    Met een nep-microfoon (--use-fake-device-for-media-stream) bestaat er een apparaat, dus een
+  //    weigering komt van de handler en niet van "geen apparaat".
   assert.equal(await page.evaluate(() => Notification.permission), 'denied')
   const media = await page.evaluate(() => navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 'toegestaan', (e) => e.name))
-  assert.notEqual(media, 'toegestaan')
-  pass('permissieverzoeken geweigerd')
+  assert.equal(media, 'NotAllowedError')
+  pass('permissieverzoeken geweigerd door de handlers')
 
-  // 10. De CSP houdt inline script en iframes tegen.
+  // 10. De CSP zelf houdt inline script en iframes tegen: Chromium meldt welke regel het tegenhield.
   const csp = await page.evaluate(() => new Promise((resolve) => {
+    const regels = []
+    document.addEventListener('securitypolicyviolation', (e) => regels.push(e.violatedDirective))
     const s = document.createElement('script')
     s.textContent = 'window.__inline = true'
     document.body.appendChild(s)
     const f = document.createElement('iframe')
     f.src = 'index.html'
     document.body.appendChild(f)
-    setTimeout(() => resolve({ inline: window.__inline === true, frames: window.frames.length && (() => { try { return window.frames[0].location.href } catch { return 'geblokkeerd' } })() }), 300)
+    setTimeout(() => { f.remove(); resolve({ inline: window.__inline === true, regels }) }, 500)
   }))
   assert.equal(csp.inline, false)
-  assert.notEqual(csp.frames, new URL('index.html', voor).href)
-  pass('CSP blokkeert inline script en iframes')
+  assert.ok(csp.regels.some((r) => r.startsWith('script-src')), `script-src gemeld: ${csp.regels}`)
+  assert.ok(csp.regels.includes('frame-src'), `frame-src gemeld: ${csp.regels}`)
+  pass('CSP blokkeert inline script (script-src) en iframes (frame-src)')
 
   await app.close()
   console.log(`\n${ok}/10 tests geslaagd`)
